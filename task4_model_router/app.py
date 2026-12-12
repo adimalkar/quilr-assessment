@@ -317,9 +317,9 @@ def create_app(
             except BaseException:  # GatewayError, unexpected bugs, cancellation: nothing delivered -> refund
                 await asyncio.shield(limiter.release(reservation.id))
                 raise
-            usage = result.body.get("usage") or {}
-            actual = usage.get("total_tokens")
-            if not isinstance(actual, int) or actual < 0:
+            usage = result.body.get("usage")
+            actual = usage.get("total_tokens") if isinstance(usage, dict) else None
+            if not isinstance(actual, int) or isinstance(actual, bool) or actual < 0:
                 actual = prompt_est + estimate_text_tokens(" " * _output_chars(result.body.get("choices", [])))
             await limiter.reconcile(reservation.id, actual, reservation.key_hash)
             headers = final_headers(actual, result.provider, result.fallback_used)
@@ -351,15 +351,21 @@ def create_app(
             delivered_chars = 0
             actual: int | None = None
             guard = ChunkGuard() if settings.redact_pii else None
+            done = False
+            errored = False
             try:
                 async for item in route.events:
                     if item == "[DONE]":
+                        done = True
                         if guard is not None and (tail := guard.finish()) is not None:
                             yield _sse(tail)
                         yield b"data: [DONE]\n\n"
                         break
                     assert isinstance(item, dict)
                     if "error" in item:
+                        errored = True
+                        if guard is not None and (tail := guard.finish()) is not None:
+                            yield _sse(tail)
                         # Committed already - no failover possible. Sanitise and end.
                         yield _sse(
                             error_body(
@@ -370,8 +376,10 @@ def create_app(
                             )
                         )
                         break
-                    if isinstance(item.get("usage"), dict) and isinstance(item["usage"].get("total_tokens"), int):
-                        actual = item["usage"]["total_tokens"]
+                    usage = item.get("usage")
+                    total_tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+                    if isinstance(total_tokens, int) and not isinstance(total_tokens, bool) and total_tokens >= 0:
+                        actual = total_tokens
                         if not client_wants_usage and not item.get("choices"):
                             continue  # we asked for the usage chunk for accounting; client didn't
                     delivered_chars += _output_chars(item.get("choices") or [])
@@ -380,6 +388,17 @@ def create_app(
                         if item is None:
                             continue
                     yield _sse(item)
+                if not done and not errored:
+                    if guard is not None and (tail := guard.finish()) is not None:
+                        yield _sse(tail)
+                    yield _sse(
+                        error_body(
+                            "upstream_error",
+                            "upstream_truncated",
+                            "The model provider stream ended unexpectedly",
+                            rid,
+                        )
+                    )
             finally:
                 await route.aclose()
                 # Client disconnects still pay for what was generated; refund only if nothing was.

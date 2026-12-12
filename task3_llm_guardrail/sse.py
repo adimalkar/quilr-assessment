@@ -138,14 +138,24 @@ async def with_heartbeat(source, interval: float | None, ping: bytes = HEARTBEAT
         return
     queue: asyncio.Queue = asyncio.Queue(maxsize=16)  # small: backpressure reaches the upstream read
     done = object()
+    stopping = False
 
     async def pump():
         try:
             async for item in source:
                 await queue.put(item)
-            await queue.put(done)
+            if not stopping:
+                await queue.put(done)
+        except asyncio.CancelledError:
+            if not stopping:
+                await queue.put(asyncio.CancelledError())
+            raise
         except BaseException as exc:
-            await queue.put(exc)
+            if not stopping:
+                await queue.put(exc)
+        finally:
+            if hasattr(source, "aclose"):
+                await source.aclose()
 
     task = asyncio.create_task(pump())
     try:
@@ -165,7 +175,9 @@ async def with_heartbeat(source, interval: float | None, ping: bytes = HEARTBEAT
         # await inside the cancelled scope. Unshielded, this cleanup would be cut short and the upstream
         # connection would stay open (the provider keeps generating and billing). Cancelling the pump
         # throws CancelledError into ``source`` at its pending read, so its own ``finally`` closes upstream.
+        # Set ``stopping`` first so a cancelled pump blocked on a full queue never tries to enqueue CancelledError.
         with anyio.CancelScope(shield=True):
+            stopping = True
             task.cancel()
             try:
                 await task

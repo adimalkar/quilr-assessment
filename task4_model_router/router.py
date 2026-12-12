@@ -316,7 +316,21 @@ class ModelRouter:
                     raw_iter = resp.aiter_raw()
                     committed = False
                     while not committed:
-                        chunk = await anext(raw_iter)
+                        try:
+                            chunk = await anext(raw_iter)
+                        except StopAsyncIteration:
+                            for ev in decoder.close():
+                                item = _decode_event(ev.data)
+                                if item is None:
+                                    continue
+                                if isinstance(item, dict) and "error" in item:
+                                    raise _PreCommitStreamError from None
+                                prefetched.append(item)
+                                if _is_first_token(item):
+                                    committed = True
+                            if not committed:
+                                raise
+                            break
                         for ev in decoder.feed(chunk):
                             item = _decode_event(ev.data)
                             if item is None:
@@ -413,6 +427,13 @@ async def _continue_stream(prefetched, raw_iter, decoder, rid: str, provider: st
                 yield item
                 if item == "[DONE]":
                     return
+        for ev in decoder.close():
+            item = _decode_event(ev.data)
+            if item is None:
+                continue
+            yield item
+            if item == "[DONE]":
+                return
     except Exception:  # transport errors *and* decode errors (bad UTF-8, oversized event) after commit
         logger.warning("rid=%s provider=%s stream broke after first token", rid, provider, exc_info=True)
         yield {

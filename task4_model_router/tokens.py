@@ -21,13 +21,22 @@ PER_MESSAGE_OVERHEAD = 3
 REPLY_PRIMER = 3
 
 
+def _part_text(part: dict[str, Any]) -> str:
+    text = part.get("text")
+    if isinstance(text, str):
+        return text
+    if text is None and len(part) <= 1:
+        return ""
+    return json.dumps(part)
+
+
 def _text_of(content: Any) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
         return content
     if isinstance(content, list):  # multi-part content: [{"type": "text", "text": ...}, ...]
-        return " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+        return " ".join(_part_text(p) for p in content if isinstance(p, dict))
     return json.dumps(content)
 
 
