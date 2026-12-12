@@ -575,3 +575,66 @@ def test_stream_heartbeat_during_idle(providers, tmp_path):
         c["delta"].get("content", "") for i in _sse_items(r.text) if isinstance(i, dict) for c in i.get("choices", [])
     )
     assert r.status_code == 200 and content.strip() == "Hello from primary"
+
+
+async def test_stream_flushes_trailing_sse_event_and_done_without_blank_line():
+    """SSE events lacking a trailing blank line at EOF must still be dispatched by decoder.close()."""
+    body = (
+        b'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n'
+        b"data: [DONE]\n"  # single LF at EOF, no blank line
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(body))
+
+    router = ModelRouter([Provider("primary", "http://p/v1")], transport=httpx.MockTransport(handler))
+    route = await router.stream({"messages": [{"role": "user", "content": "hi"}]}, "rid-eof")
+    events = [item async for item in route.events]
+    await route.aclose()
+    await router.aclose()
+    assert events[-1] == "[DONE]"
+
+
+@pytest.mark.parametrize("with_error_event", [False, True])
+def test_router_stream_truncation_flushes_guardrail_and_reports_error(tmp_path, with_error_event):
+    """If an upstream stream truncates or errors after commit, held-back redacted text must still flush."""
+
+    class _ChunkedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"index":0,"delta":{"content":"Mail jane@example.com and bob"},"finish_reason":null}]}\n\n'
+            if with_error_event:
+                yield b'data: {"error":{"message":"internal shard crash"}}\n\n'
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_ChunkedStream())
+
+    settings = RouterSettings(
+        db_path=str(tmp_path / "trunc.db"),
+        primary=Provider("primary", "http://p/v1"),
+        secondary=Provider("secondary", "http://s/v1"),
+        tenants=[(TENANT, "acme", None)],
+        redact_pii=True,
+        heartbeat_s=None,
+    )
+    with run_uvicorn(create_app(settings, transport=httpx.MockTransport(handler))) as url:
+        r = chat(url, stream=True)
+    items = _sse_items(r.text)
+    content = "".join(c["delta"].get("content", "") for i in items if isinstance(i, dict) for c in i.get("choices", []))
+    assert "jane@example.com" not in r.text
+    assert content == "Mail [REDACTED] and bob"
+    expected_code = "upstream_stream_interrupted" if with_error_event else "upstream_truncated"
+    assert items[-1]["error"]["code"] == expected_code
+
+
+def test_multipart_non_string_text_and_non_text_parts_do_not_500(gw):
+    """Non-string/null text fields or non-text content parts must not crash token estimation with TypeError."""
+    from task4_model_router.tokens import estimate_prompt_tokens
+
+    parts = [
+        {"type": "text", "text": None},
+        {"type": "text", "text": 123},
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+    ]
+    assert estimate_prompt_tokens([{"role": "user", "content": parts}]) > 10
+    r = chat(gw, messages=[{"role": "user", "content": parts}])
+    assert r.status_code == 200

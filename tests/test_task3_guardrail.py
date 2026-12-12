@@ -534,3 +534,29 @@ def test_heartbeat_keeps_idle_stream_alive():
     assert text.count(": ping") >= 2
     assert text.index(": ping") < text.index('"content"')
     assert "jane@x.org" not in text and _events(text)[-1] == "[DONE]"
+
+
+async def test_with_heartbeat_aclose_when_queue_full_does_not_deadlock():
+    """Closing the consumer while backpressure has filled the internal queue must not deadlock."""
+    import asyncio
+
+    from task3_llm_guardrail.sse import with_heartbeat
+
+    closed = asyncio.Event()
+
+    async def fast_source():
+        try:
+            for i in range(100):
+                yield f"data: {i}\n\n".encode()
+                await asyncio.sleep(0)
+        finally:
+            closed.set()
+
+    gen = with_heartbeat(fast_source(), interval=1.0)
+    first = await anext(gen)
+    assert first == b"data: 0\n\n"
+    # Let the background pump fill the bounded queue (maxsize=16) and block on put().
+    for _ in range(25):
+        await asyncio.sleep(0)
+    await asyncio.wait_for(gen.aclose(), timeout=1.0)
+    assert closed.is_set()
