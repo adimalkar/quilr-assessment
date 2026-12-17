@@ -638,3 +638,47 @@ def test_multipart_non_string_text_and_non_text_parts_do_not_500(gw):
     assert estimate_prompt_tokens([{"role": "user", "content": parts}]) > 10
     r = chat(gw, messages=[{"role": "user", "content": parts}])
     assert r.status_code == 200
+
+
+@pytest.mark.parametrize("bad_stream_options", ["invalid", ["include_usage"], 123])
+def test_invalid_stream_options_rejected_with_400_and_no_reservation_leak(gw, bad_stream_options):
+    r = chat(gw, key="tenant-key-tiny", stream=True, max_tokens=2_000, stream_options=bad_stream_options)
+    assert_error_envelope(r, 400, "invalid_request_error", "invalid_request")
+    # Verify no token reservation was leaked in the 3,000-TPM tiny tenant budget.
+    ok = chat(gw, key="tenant-key-tiny", max_tokens=2_900)
+    assert ok.status_code == 200
+
+
+def test_stream_strips_usage_on_choice_chunk_and_null_usage_when_not_requested(tmp_path):
+    body = (
+        b'data: {"choices":[],"usage":null}\n\n'
+        b'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"total_tokens":25}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not json.loads(request.content).get("stream"):
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"total_tokens": 10},
+                },
+            )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(body))
+
+    settings = RouterSettings(
+        db_path=str(tmp_path / "usage.db"),
+        primary=Provider("primary", "http://p/v1"),
+        secondary=Provider("secondary", "http://s/v1"),
+        tenants=[(TENANT, "acme", None)],
+        heartbeat_s=None,
+    )
+    with run_uvicorn(create_app(settings, transport=httpx.MockTransport(handler))) as url:
+        without_usage = _sse_items(chat(url, stream=True).text)
+        with_usage = _sse_items(chat(url, stream=True, stream_options={"include_usage": True}).text)
+        remaining = chat(url, max_tokens=10)
+    assert all(not (isinstance(i, dict) and "usage" in i) for i in without_usage)
+    assert any(isinstance(i, dict) and (i.get("usage") or {}).get("total_tokens") == 25 for i in with_usage)
+    assert remaining.status_code == 200
+    assert int(remaining.headers["x-ratelimit-remaining-tokens"]) == 50_000 - 25 - 25 - 10

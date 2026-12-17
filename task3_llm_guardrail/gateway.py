@@ -26,7 +26,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -34,7 +34,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from .sse import SSEDecoder, encode_event, with_heartbeat
+from .sse import SSEDecoder, SSEEvent, encode_event, with_heartbeat
 from .stream_guard import ChunkGuard, redact_completion
 
 logger = logging.getLogger("task3.guardrail")
@@ -158,32 +158,51 @@ async def _guarded_stream(upstream: httpx.Response, rid: str, t0: float) -> Asyn
     decoder, guard = SSEDecoder(), ChunkGuard()
     first_out: float | None = None
     done = False
-    try:
-        async for raw in upstream.aiter_raw():
-            for event in decoder.feed(raw):
-                if event.data.strip() == "[DONE]":
-                    done = True
-                    break
-                try:
-                    chunk = json.loads(event.data)
-                except ValueError:
-                    continue  # not JSON (e.g. provider keep-alive data): nothing to forward
-                if isinstance(chunk, dict) and "error" in chunk:
-                    logger.warning("rid=%s upstream sent in-stream error", rid)
-                    yield _error_event("Upstream provider error", "upstream_error", "upstream_stream_error", rid)
-                    return
-                out = guard.process(chunk)
-                if out is not None:
+    errored = False
+
+    def process_events(events: Iterator[SSEEvent]) -> Iterator[bytes]:
+        nonlocal first_out, done, errored
+        for event in events:
+            if event.data.strip() == "[DONE]":
+                done = True
+                return
+            try:
+                chunk = json.loads(event.data)
+            except ValueError:
+                continue  # not JSON (e.g. provider keep-alive data): nothing to forward
+            if not isinstance(chunk, dict):
+                continue
+            if "error" in chunk:
+                logger.warning("rid=%s upstream sent in-stream error", rid)
+                tail = guard.finish()
+                if tail is not None:
                     if first_out is None:
                         first_out = time.perf_counter()
-                    yield encode_event(json.dumps(out, separators=(",", ":"), ensure_ascii=False))
-            if done:
+                    yield encode_event(json.dumps(tail, separators=(",", ":"), ensure_ascii=False))
+                yield _error_event("Upstream provider error", "upstream_error", "upstream_stream_error", rid)
+                errored = True
+                return
+            out = guard.process(chunk)
+            if out is not None:
+                if first_out is None:
+                    first_out = time.perf_counter()
+                yield encode_event(json.dumps(out, separators=(",", ":"), ensure_ascii=False))
+
+    try:
+        async for raw in upstream.aiter_raw():
+            for frame in process_events(decoder.feed(raw)):
+                yield frame
+            if done or errored:
                 break
-        if not done:
-            for _ in decoder.close():
-                pass  # trailing partial event without [DONE]: treated as truncation below
+        if not done and not errored:
+            for frame in process_events(decoder.close()):
+                yield frame
+        if errored:
+            return
         tail = guard.finish()
         if tail is not None:
+            if first_out is None:
+                first_out = time.perf_counter()
             yield encode_event(json.dumps(tail, separators=(",", ":"), ensure_ascii=False))
         if not done:
             logger.warning("rid=%s upstream stream ended without [DONE]", rid)

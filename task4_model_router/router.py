@@ -299,7 +299,9 @@ class ModelRouter:
             payload = self._payload(provider, body)
             payload["stream"] = True
             # Ask for the usage chunk so the limiter can reconcile actual tokens.
-            payload["stream_options"] = {**(payload.get("stream_options") or {}), "include_usage": True}
+            raw_stream_options = payload.get("stream_options")
+            stream_options = raw_stream_options if isinstance(raw_stream_options, dict) else {}
+            payload["stream_options"] = {**stream_options, "include_usage": True}
             req = self._client.build_request("POST", provider.url, json=payload, headers=self._headers(provider, rid))
             resp: httpx.Response | None = None
             decoder = SSEDecoder()
