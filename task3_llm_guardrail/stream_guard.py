@@ -122,13 +122,16 @@ class ChunkGuard:
             body = {k: v for k, v in choice.items() if k not in ("index", "finish_reason")}
             new_body, emitted = self._walk(idx, body, ("choice",))
             new_choice = {"index": idx, **new_body}
-            new_choice.setdefault("delta", {})
+            if not isinstance(new_choice.get("delta"), dict):
+                new_choice["delta"] = {}
             if "finish_reason" in choice:
                 new_choice["finish_reason"] = choice["finish_reason"]
             if choice.get("finish_reason"):
                 self._flush_choice(idx, new_choice)
                 self._finished.add(idx)
                 emitted = True
+            else:
+                self._finished.discard(idx)
             keep |= emitted
             new_choices.append(new_choice)
         self._update_stats()
@@ -186,7 +189,7 @@ def _append_at(root: dict[str, Any], path: tuple, tail: str) -> None:
                 ):
                     target = item
                     break
-            if kind == "@pos" and isinstance(ident, int) and ident < len(node):
+            if kind == "@pos" and isinstance(ident, int) and ident < len(node) and isinstance(node[ident], dict):
                 target = node[ident]
             if target is None:
                 target = {"index": ident} if kind == "@index" else ({"id": ident} if kind == "@id" else {})
@@ -197,7 +200,10 @@ def _append_at(root: dict[str, Any], path: tuple, tail: str) -> None:
                 node[elem] = (node.get(elem) or "") + tail
                 return
             nxt = path[depth + 1]
-            node = node.setdefault(elem, [] if isinstance(nxt, tuple) else {})
+            expected: type = list if isinstance(nxt, tuple) else dict
+            if not isinstance(node.get(elem), expected):
+                node[elem] = expected()
+            node = node[elem]
 
 
 def redact_completion(body: dict[str, Any]) -> int:

@@ -560,3 +560,122 @@ async def test_with_heartbeat_aclose_when_queue_full_does_not_deadlock():
         await asyncio.sleep(0)
     await asyncio.wait_for(gen.aclose(), timeout=1.0)
     assert closed.is_set()
+
+
+def test_guardrail_stream_flushes_trailing_sse_event_and_done_without_blank_line():
+    """Trailing SSE events / [DONE] lacking a final blank line at EOF must still be dispatched."""
+    body = (
+        b'data: {"choices":[{"index":0,"delta":{"content":"Mail jane@x.org"},"finish_reason":null}]}\n\ndata: [DONE]\n'
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(body))
+
+    app = create_app(
+        GuardSettings(upstream_base_url="http://up/v1", heartbeat_s=None), transport=httpx.MockTransport(handler)
+    )
+    with run_uvicorn(app) as gw:
+        r = httpx.post(
+            f"{gw}/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], "stream": True}
+        )
+    events = _events(r.text)
+    assert events[-1] == "[DONE]"
+    assert _content(events) == "Mail [REDACTED]"
+    assert "jane@x.org" not in r.text
+
+
+def test_guardrail_stream_flushes_held_text_before_midstream_error():
+    """An in-stream upstream error must still flush held-back redacted text before reporting the error."""
+    body = (
+        b'data: {"choices":[{"index":0,"delta":{"content":"Mail jane@example.com and bob"},"finish_reason":null}]}\n\n'
+        b'data: {"error":{"message":"internal shard crash"}}\n\n'
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(body))
+
+    app = create_app(
+        GuardSettings(upstream_base_url="http://up/v1", heartbeat_s=None), transport=httpx.MockTransport(handler)
+    )
+    with run_uvicorn(app) as gw:
+        r = httpx.post(
+            f"{gw}/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], "stream": True}
+        )
+    events = _events(r.text)
+    assert "jane@example.com" not in r.text
+    assert _content(events) == "Mail [REDACTED] and bob"
+    assert events[-1]["error"]["code"] == "upstream_stream_error"
+
+
+def test_guardrail_stream_ignores_non_dict_json_events():
+    body = (
+        b"data: null\n\n"
+        b"data: []\n\n"
+        b'data: {"choices":[{"index":0,"delta":{"content":"hi jane@x.org"},"finish_reason":"stop"}]}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(body))
+
+    app = create_app(
+        GuardSettings(upstream_base_url="http://up/v1", heartbeat_s=None), transport=httpx.MockTransport(handler)
+    )
+    with run_uvicorn(app) as gw:
+        r = httpx.post(
+            f"{gw}/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], "stream": True}
+        )
+    events = _events(r.text)
+    assert events[-1] == "[DONE]"
+    assert _content(events) == "hi [REDACTED]"
+
+
+def test_chunk_guard_flushes_when_finish_chunk_has_null_delta_or_null_tool_calls():
+    # Case 1: delta is null on the finish_reason chunk while content is held back.
+    out_null_delta = _run_guard(
+        [
+            {"choices": [{"index": 0, "delta": {"content": "Mail jane@x.org"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": None, "finish_reason": "stop"}]},
+        ]
+    )
+    assert _collect(out_null_delta, "delta", "content") == "Mail [REDACTED]"
+
+    # Case 2: delta.tool_calls is null on the finish_reason chunk while tool_calls arguments are held back.
+    out_null_tools = _run_guard(
+        [
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "function": {"name": "f", "arguments": '{"a":"jane@x.org"}'},
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            },
+            {"choices": [{"index": 0, "delta": {"content": None, "tool_calls": None}, "finish_reason": "tool_calls"}]},
+        ]
+    )
+    args = "".join(
+        tc.get("function", {}).get("arguments", "")
+        for c in out_null_tools
+        for tc in c["choices"][0]["delta"].get("tool_calls") or []
+    )
+    assert json.loads(args) == {"a": "[REDACTED]"}
+
+
+def test_chunk_guard_flushes_text_arriving_after_finish_reason():
+    out = _run_guard(
+        [
+            {"choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": "stop"}]},
+            {"choices": [{"index": 0, "delta": {"content": " bob"}, "finish_reason": None}]},
+        ]
+    )
+    assert _collect(out, "delta", "content") == "hello bob"

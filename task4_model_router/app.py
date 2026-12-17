@@ -60,6 +60,7 @@ class ChatRequest(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1, le=200_000)
     max_completion_tokens: int | None = Field(default=None, ge=1, le=200_000)
     stream: bool = False
+    stream_options: dict[str, Any] | None = None
     n: int | None = Field(default=None, ge=1, le=128)
     tools: list[dict[str, Any]] | None = None
 
@@ -338,7 +339,10 @@ def create_app(
             return JSONResponse(result.body, headers=headers)
 
         # ---------------------------------------------------------- streaming
-        client_wants_usage = bool((payload.get("stream_options") or {}).get("include_usage"))
+        raw_stream_options = payload.get("stream_options")
+        client_wants_usage = (
+            bool(raw_stream_options.get("include_usage")) if isinstance(raw_stream_options, dict) else False
+        )
         try:
             route = await router.stream(payload, rid)
         except AllProvidersFailed as exc:
@@ -380,8 +384,10 @@ def create_app(
                     total_tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
                     if isinstance(total_tokens, int) and not isinstance(total_tokens, bool) and total_tokens >= 0:
                         actual = total_tokens
-                        if not client_wants_usage and not item.get("choices"):
+                    if not client_wants_usage and "usage" in item:
+                        if not item.get("choices"):
                             continue  # we asked for the usage chunk for accounting; client didn't
+                        item = {k: v for k, v in item.items() if k != "usage"}
                     delivered_chars += _output_chars(item.get("choices") or [])
                     if guard is not None:
                         item = guard.process(item)
