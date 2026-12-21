@@ -118,6 +118,10 @@ def _json(status: int, body: Any, headers: dict[str, str] | None = None) -> Resp
     return Response(rpc.dumps(body), status_code=status, media_type="application/json", headers=headers)
 
 
+def _media_type(content_type: str) -> str:
+    return content_type.split(";", 1)[0].strip().lower()
+
+
 def create_app(settings: GatewaySettings, *, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
     verifier = TokenVerifier(settings.jwt_secret, issuer=settings.jwt_issuer, audience=settings.jwt_audience)
     sessions = SessionBinder(settings.jwt_secret)
@@ -170,13 +174,15 @@ def create_app(settings: GatewaySettings, *, transport: httpx.AsyncBaseTransport
         the value we check must be the value we forward, so refuse ambiguity outright."""
         seen = Counter(k for k, _ in request.headers.items())
         for name, count in seen.items():
-            if count > 1 and (name in _FORWARD_REQUEST_HEADERS or name.startswith("mcp-") or name == "authorization"):
+            if count > 1 and (
+                name in _FORWARD_REQUEST_HEADERS or name.startswith("mcp-") or name in ("authorization", "origin")
+            ):
                 raise _Reject(400, rpc.error(None, rpc.INVALID_REQUEST, f"Header {name!r} must not be repeated"))
 
     def authenticate(request: Request) -> tuple[Principal, str | None]:
         """Returns (principal, downstream session id or None)."""
-        check_origin(request)
         check_single_valued_headers(request)
+        check_origin(request)
         try:
             principal = verifier.verify_header(request.headers.get("authorization"))
         except AuthError as exc:
@@ -226,7 +232,7 @@ def create_app(settings: GatewaySettings, *, transport: httpx.AsyncBaseTransport
                 v = sessions.wrap(principal.subject, v)
             response.headers.append(k, v)
         response.headers["x-request-id"] = rid
-        if upstream.headers.get("content-type", "").startswith("text/event-stream"):
+        if _media_type(upstream.headers.get("content-type", "")) == "text/event-stream":
             response.headers["cache-control"] = "no-cache"
             response.headers["x-accel-buffering"] = "no"  # stop nginx & friends from buffering SSE
         return response
@@ -385,7 +391,8 @@ def create_app(settings: GatewaySettings, *, transport: httpx.AsyncBaseTransport
                     )
                 continue
             kept.append(tool)
-        msg["result"]["tools"] = kept
+        # Re-filter in case a duplicate entry later in this same response tainted a tool already appended to kept.
+        msg["result"]["tools"] = [t for t in kept if t["name"] not in tainted_tools]
         return msg
 
     def redact_result(msg: Any, counter: list[int]) -> Any:
@@ -409,9 +416,10 @@ def create_app(settings: GatewaySettings, *, transport: httpx.AsyncBaseTransport
     def rewrite_body(body: bytes, content_type: str, transform) -> bytes:
         """Apply ``transform`` to each JSON-RPC message in a JSON or SSE body. Fails closed: anything
         that can't be parsed is dropped rather than passed through unfiltered."""
-        if content_type.startswith("application/json"):
+        media_type = _media_type(content_type)
+        if media_type == "application/json":
             return rpc.dumps(transform(json.loads(body)))
-        if content_type.startswith("text/event-stream"):
+        if media_type == "text/event-stream":
             decoder, out = SSEDecoder(), []
             for ev in [*decoder.feed(body), *decoder.close()]:
                 try:
