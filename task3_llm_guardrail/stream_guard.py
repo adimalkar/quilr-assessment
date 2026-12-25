@@ -37,10 +37,15 @@ DROPPED_KEYS = frozenset({"logprobs"})
 PathElem = str | tuple[str, Any]
 
 
+def _is_int_index(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _elem_key(item: Any, position: int) -> tuple[str, Any]:
     if isinstance(item, dict):
-        if isinstance(item.get("index"), int):
-            return ("@index", item["index"])
+        idx = item.get("index")
+        if _is_int_index(idx):
+            return ("@index", idx)
         if isinstance(item.get("id"), str):
             return ("@id", item["id"])
     return ("@pos", position)
@@ -118,7 +123,8 @@ class ChunkGuard:
         for pos, choice in enumerate(chunk.get("choices") or []):
             if not isinstance(choice, dict):
                 continue
-            idx = choice.get("index", pos)
+            raw_idx = choice.get("index")
+            idx = raw_idx if _is_int_index(raw_idx) else pos
             body = {k: v for k, v in choice.items() if k not in ("index", "finish_reason")}
             new_body, emitted = self._walk(idx, body, ("choice",))
             new_choice = {"index": idx, **new_body}
@@ -184,9 +190,12 @@ def _append_at(root: dict[str, Any], path: tuple, tail: str) -> None:
             kind, ident = elem
             target = None
             for item in node:
-                if (kind == "@index" and isinstance(item, dict) and item.get("index") == ident) or (
-                    kind == "@id" and isinstance(item, dict) and item.get("id") == ident
-                ):
+                if (
+                    kind == "@index"
+                    and isinstance(item, dict)
+                    and _is_int_index(item.get("index"))
+                    and item.get("index") == ident
+                ) or (kind == "@id" and isinstance(item, dict) and item.get("id") == ident):
                     target = item
                     break
             if kind == "@pos" and isinstance(ident, int) and ident < len(node) and isinstance(node[ident], dict):

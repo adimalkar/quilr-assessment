@@ -56,7 +56,7 @@ _EMAIL = (
     r"[^\W\d_]{2,63}"  # TLD
     r"(?![^\W\d_])"  # a TLD is letters only: it ends at the first non-letter ("a@b.com5" is still an email)
 )
-_SEP = r"[ \-.\u2013\u2014]"  # space, hyphen, dot, en/em dash
+_SEP = r"[ \-.\u00a0\u2013\u2014]"  # space, hyphen, dot, non-breaking space, en/em dash
 # US SSN with one consistent separator (named backref: numbered refs break once patterns are combined).
 # Presidio-style invalid ranges excluded: area 000/666, group 00, serial 0000. The 3-2-4 separator shape
 # is a strong signal, so it is matched even when glued to other characters or digits ("SSN-123-45-6789",

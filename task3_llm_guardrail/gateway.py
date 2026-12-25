@@ -104,9 +104,16 @@ def create_app(settings: GuardSettings, *, transport: httpx.AsyncBaseTransport |
     async def chat_completions(request: Request) -> Response:
         rid = f"req_{uuid.uuid4().hex}"
         t0 = time.perf_counter()
-        raw = await request.body()
-        if len(raw) > settings.max_body_bytes:
+        declared = request.headers.get("content-length")
+        if declared and declared.strip().isdigit() and int(declared) > settings.max_body_bytes:
             return _error(413, "Request body too large", "invalid_request_error", "body_too_large", rid)
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > settings.max_body_bytes:
+                return _error(413, "Request body too large", "invalid_request_error", "body_too_large", rid)
+            chunks.append(chunk)
+        raw = b"".join(chunks)
         try:
             body = json.loads(raw)
         except ValueError:
@@ -114,7 +121,10 @@ def create_app(settings: GuardSettings, *, transport: httpx.AsyncBaseTransport |
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
             return _error(400, "'messages' must be an array", "invalid_request_error", "invalid_messages", rid)
 
-        stream = bool(body.get("stream"))
+        raw_stream = body.get("stream", False)
+        if raw_stream is not None and not isinstance(raw_stream, bool):
+            return _error(400, "'stream' must be a boolean", "invalid_request_error", "invalid_stream", rid)
+        stream = bool(raw_stream)
         req = client.build_request("POST", "chat/completions", json=body, headers=upstream_headers())
         try:
             upstream = await client.send(req, stream=True)
