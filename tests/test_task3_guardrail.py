@@ -679,3 +679,143 @@ def test_chunk_guard_flushes_text_arriving_after_finish_reason():
         ]
     )
     assert _collect(out, "delta", "content") == "hello bob"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("4111\u00a01111\u00a01111\u00a01111", "[REDACTED]"),
+        ("3782\u00a0822463\u00a010005", "[REDACTED]"),
+        ("123\u00a045\u00a06789", "[REDACTED]"),
+        ("4111\u00a01111\u00a01111\u00a01112", "4111\u00a01111\u00a01111\u00a01112"),  # still Luhn-gated
+        ("123\u00a045-6789", "123\u00a045-6789"),  # mixed separators still ignored
+    ],
+)
+def test_nbsp_separated_pii_redacted_batch_and_streaming(text, expected):
+    assert redact_text(text)[0] == expected
+    assert _stream(text, [1] * len(text))[0] == expected
+    assert _stream(text, [3] * len(text))[0] == expected
+
+
+def test_chunk_guard_handles_unhashable_and_bool_indices():
+    from task3_llm_guardrail.stream_guard import _elem_key
+
+    assert _elem_key({"index": True}, 0) == ("@pos", 0)
+    assert _elem_key({"index": False}, 1) == ("@pos", 1)
+    assert _elem_key({"index": 1}, 0) == ("@index", 1)
+
+    # Unhashable choice.index must fall back to positional index instead of crashing with TypeError.
+    out = _run_guard(
+        [
+            {"choices": [{"index": {"bad": 1}, "delta": {"content": "mail jane@x.org"}, "finish_reason": None}]},
+            {"choices": [{"index": {"bad": 1}, "delta": {}, "finish_reason": "stop"}]},
+        ]
+    )
+    assert _collect(out, "delta", "content") == "mail [REDACTED]"
+
+    # Boolean tool_call index must not collide with integer index 1 (or 0).
+    out_tools = _run_guard(
+        [
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 1, "id": "call_1", "function": {"name": "f", "arguments": "keep "}},
+                                {"index": True, "id": "call_b", "function": {"name": "g", "arguments": "jane@x.org"}},
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            },
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        ]
+    )
+    by_id: dict[str, str] = {}
+    for c in out_tools:
+        for tc in c["choices"][0]["delta"].get("tool_calls") or []:
+            if "id" in tc:
+                by_id[tc["id"]] = by_id.get(tc["id"], "") + tc.get("function", {}).get("arguments", "")
+    assert by_id == {"call_1": "keep ", "call_b": "[REDACTED]"}
+
+    # Boolean choice.index must not collide with integer choice.index 1.
+    out_choices = _run_guard(
+        [
+            {
+                "choices": [
+                    {"index": True, "delta": {"content": "a "}, "finish_reason": None},
+                    {"index": 1, "delta": {"content": "jane@x.org"}, "finish_reason": None},
+                ]
+            },
+            {
+                "choices": [
+                    {"index": True, "delta": {}, "finish_reason": "stop"},
+                    {"index": 1, "delta": {}, "finish_reason": "stop"},
+                ]
+            },
+        ]
+    )
+    assert "jane@x.org" not in json.dumps(out_choices)
+    assert _content(out_choices, choice=0) == "a "
+    assert _content(out_choices, choice=1) == "[REDACTED]"
+
+
+@pytest.mark.parametrize("bad_stream", ["false", "true", 1, ["yes"], {"a": 1}])
+def test_guardrail_rejects_non_boolean_stream_field(stack, bad_stream):
+    resp = httpx.post(
+        f"{stack['gw']}/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "hi"}], "stream": bad_stream},
+        timeout=10,
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "invalid_stream"
+
+
+def test_guardrail_accepts_null_stream_as_non_streaming(stack):
+    resp = httpx.post(
+        f"{stack['gw']}/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "mail jane@x.org"}], "stream": None},
+        timeout=10,
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("application/json")
+    assert "jane@x.org" not in resp.text and "[REDACTED]" in resp.text
+
+
+def test_guardrail_enforces_max_body_bytes_streaming_and_content_length():
+    seen = []
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        seen.append(1)
+        return httpx.Response(200, json={"choices": []})
+
+    app = create_app(
+        GuardSettings(upstream_base_url="http://up/v1", max_body_bytes=128), transport=httpx.MockTransport(handler)
+    )
+    with run_uvicorn(app) as gw:
+        # Oversized body via Content-Length.
+        r1 = httpx.post(
+            f"{gw}/v1/chat/completions",
+            content=b'{"messages":[{"role":"user","content":"' + b"x" * 200 + b'"}]}',
+            headers={"content-type": "application/json"},
+            timeout=10,
+        )
+        # Oversized body via chunked streaming (no Content-Length header).
+
+        def chunks():
+            yield b'{"messages":[{"role":"user","content":"'
+            for _ in range(10):
+                yield b"y" * 32
+            yield b'"}]}'
+
+        r2 = httpx.post(
+            f"{gw}/v1/chat/completions",
+            content=chunks(),
+            headers={"content-type": "application/json"},
+            timeout=10,
+        )
+    assert r1.status_code == 413 and r1.json()["error"]["code"] == "body_too_large"
+    assert r2.status_code == 413 and r2.json()["error"]["code"] == "body_too_large"
+    assert seen == []
