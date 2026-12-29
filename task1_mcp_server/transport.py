@@ -50,6 +50,10 @@ def _bounded_int(text: str) -> int:
     return int(text)
 
 
+def _no_constants(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token}")
+
+
 def _has_lone_surrogate(obj: Any) -> bool:
     stack = [obj]
     while stack:
@@ -128,9 +132,12 @@ async def jsonrpc_stdio(wire_in: BinaryIO, wire_out: BinaryIO) -> AsyncIterator[
                     if not raw.strip():
                         continue
                     try:
-                        payload = json.loads(raw.decode("utf-8"), parse_int=_bounded_int)
+                        payload = json.loads(raw.decode("utf-8"), parse_int=_bounded_int, parse_constant=_no_constants)
                     except _NumberTooLarge:
                         await emit(_error_frame(types.INVALID_REQUEST, "Number too large"))
+                        continue
+                    except RecursionError:
+                        await emit(_error_frame(types.INVALID_REQUEST, "Request nested too deeply"))
                         continue
                     except (UnicodeDecodeError, ValueError):
                         logger.warning("parse error on inbound frame")

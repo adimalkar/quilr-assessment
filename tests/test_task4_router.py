@@ -682,3 +682,27 @@ def test_stream_strips_usage_on_choice_chunk_and_null_usage_when_not_requested(t
     assert any(isinstance(i, dict) and (i.get("usage") or {}).get("total_tokens") == 25 for i in with_usage)
     assert remaining.status_code == 200
     assert int(remaining.headers["x-ratelimit-remaining-tokens"]) == 50_000 - 25 - 25 - 10
+
+
+@pytest.mark.parametrize("raw_value", ["nan", "NaN", "inf", "-inf"])
+def test_retry_after_non_finite_falls_back_to_default_cooldown(raw_value):
+    from task4_model_router.router import _retry_after_seconds
+
+    resp = httpx.Response(429, headers={"retry-after": raw_value})
+    assert _retry_after_seconds(resp) is None
+
+    clock = FakeClock(0)
+    cb = CircuitBreaker(rate_limit_default_s=5.0, clock=clock)
+    cb.record_rate_limited("p", _retry_after_seconds(resp))
+    assert not cb.available("p")
+    clock.advance(4.9)
+    assert not cb.available("p")
+    clock.advance(0.1)
+    assert cb.available("p")
+
+
+def test_is_first_token_handles_malformed_choice_and_delta():
+    from task4_model_router.router import _is_first_token
+
+    assert _is_first_token({"choices": [None, "bad", {"delta": "not-a-dict"}]}) is False
+    assert _is_first_token({"choices": [None, {"delta": {"content": "hi"}}]}) is True

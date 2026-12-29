@@ -420,6 +420,20 @@ def test_huge_integer_is_invalid_request_not_parse_error(server):
     assert server.recv()["error"]["code"] == INVALID_REQUEST
 
 
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+def test_non_standard_json_constants_rejected_for_any_method(server, literal):
+    server.send_raw('{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":%s}}' % literal)
+    assert server.recv()["error"]["code"] == PARSE_ERROR
+    assert server.request("ping")["result"] == {}
+
+
+def test_deeply_nested_json_rejected_and_server_survives(server):
+    server.send_raw("[" * 50_000 + "]" * 50_000)
+    assert server.recv()["error"] == {"code": INVALID_REQUEST, "message": "Request nested too deeply"}
+    assert server.request("ping")["result"] == {}
+    assert server.proc.poll() is None
+
+
 @pytest.mark.parametrize("reason", ["​" * 10, "\x00" * 10, "a​b​c​d​e", " " * 12, "a b c d e f g"])
 def test_reason_must_have_real_content(server, reason):
     resp = server.call("trigger_refund", {"customer_id": "CUST-10001", "amount": 1.0, "reason": reason})

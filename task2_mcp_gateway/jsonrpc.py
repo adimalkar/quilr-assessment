@@ -70,7 +70,12 @@ def _no_constants(token: str) -> Any:
 
 
 def loads_strict(raw: bytes) -> Any:
-    obj = json.loads(raw, object_pairs_hook=_reject_duplicates, parse_constant=_no_constants, parse_int=_bounded_int)
+    try:
+        obj = json.loads(
+            raw, object_pairs_hook=_reject_duplicates, parse_constant=_no_constants, parse_int=_bounded_int
+        )
+    except RecursionError:
+        raise UnsafeJSONError("JSON nested too deeply") from None
     if _has_lone_surrogate(obj):
         # "\ud800" is legal JSON but not Unicode: downstream decoders disagree on how to treat it.
         raise UnsafeJSONError("Unpaired UTF-16 surrogate in string")

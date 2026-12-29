@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -142,9 +143,12 @@ def _retry_after_seconds(resp: httpx.Response) -> float | None:
     if value is None:
         return None
     try:
-        return max(0.0, float(value))
+        seconds = float(value)
     except ValueError:
         return None  # HTTP-date form: fall back to the default cooldown
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
 
 
 @dataclass
@@ -409,7 +413,11 @@ def _is_first_token(item: dict[str, Any] | str) -> bool:
     if not isinstance(item, dict):
         return False
     for choice in item.get("choices") or []:
-        delta = choice.get("delta") or {}
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            delta = {}
         if delta.get("content") or delta.get("tool_calls") or delta.get("refusal") or choice.get("finish_reason"):
             return True
     return False
