@@ -819,3 +819,39 @@ def test_guardrail_enforces_max_body_bytes_streaming_and_content_length():
     assert r1.status_code == 413 and r1.json()["error"]["code"] == "body_too_large"
     assert r2.status_code == 413 and r2.json()["error"]["code"] == "body_too_large"
     assert seen == []
+
+
+@pytest.mark.parametrize("raw_retry", ["²", "³", "①", "١٢", "2500"])
+def test_sse_decoder_ignores_non_ascii_retry_digits(raw_retry):
+    from task3_llm_guardrail.sse import SSEDecoder
+
+    decoder = SSEDecoder()
+    events = list(decoder.feed(f"retry: {raw_retry}\ndata: ok\n\n".encode()))
+    assert len(events) == 1
+    assert events[0].data == "ok"
+    assert events[0].retry == (2500 if raw_retry == "2500" else None)
+
+
+def test_guardrail_stream_survives_non_ascii_retry_field():
+    body = (
+        b"retry: \xc2\xb2\n"
+        b'data: {"choices":[{"index":0,"delta":{"content":"Mail jane@x.org"},"finish_reason":"stop"}]}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(body))
+
+    app = create_app(
+        GuardSettings(upstream_base_url="http://up/v1", heartbeat_s=None), transport=httpx.MockTransport(handler)
+    )
+    with run_uvicorn(app) as gw:
+        r = httpx.post(
+            f"{gw}/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], "stream": True},
+            timeout=10,
+        )
+    events = _events(r.text)
+    assert events[-1] == "[DONE]"
+    assert _content(events) == "Mail [REDACTED]"
+    assert "jane@x.org" not in r.text

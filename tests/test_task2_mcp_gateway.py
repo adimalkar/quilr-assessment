@@ -449,8 +449,9 @@ def test_session_binding_survives_gateway_restart(stack, tokens):
         b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_customer_record","arguments":{"customer_id":"\\ud800"}}}',
         b'{"jsonrpc":"2.0","id":"\\udfff","method":"tools/list"}',
         b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"n":' + b"9" * 5000 + b"}}",
+        b"[" * 50_000 + b"]" * 50_000,
     ],
-    ids=["surrogate-arg", "surrogate-id", "huge-int"],
+    ids=["surrogate-arg", "surrogate-id", "huge-int", "deep-nesting"],
 )
 def test_unsafe_json_is_invalid_request_not_500(stack, tokens, raw):
     s = McpHttpSession(stack["gateway"], tokens["viewer"]).initialize()
